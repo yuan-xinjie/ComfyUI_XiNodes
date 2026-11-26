@@ -1,15 +1,114 @@
-﻿import os
+import os
 import io
 import re
+import json
 import base64
 import numpy as np
 import torch
 from PIL import Image
 
-from google import genai
-from google.genai import types
-
 from comfy_api.latest import io as comfy_io
+
+# google-genai is imported lazily: a missing optional dependency must only
+# fail this node at call time, not the whole pack at ComfyUI load time.
+genai = None
+types = None
+
+_CAMEL_SHIM_INSTALLED = False
+_CAMEL_SHIM_CHECKED = False
+
+
+def _snake_to_camel(name):
+    return re.sub(r"_([a-zA-Z])", lambda match: match.group(1).upper(), name)
+
+
+def _camelize_request_dict(obj):
+    """把请求体里的 snake_case 键递归改成 camelCase。
+
+    google-genai 2.x/3.x 在序列化 inlineData（图片）时只把最外层键转成驼峰，
+    内层 Blob 的 mime_type 仍是 snake_case；Google 官方端点两种都接受，但不少
+    中转网关（如 haochang 这类）只认 camelCase，于是图片被当成无效附件丢掉，
+    模型只按文字瞎编，表现为「输出图与输入图完全无关」，甚至把 base64 当文本
+    计 token 而报 65536 超限。
+    """
+    if isinstance(obj, dict):
+        return {
+            (key if key.startswith("_") else _snake_to_camel(key)): _camelize_request_dict(value)
+            for key, value in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_camelize_request_dict(item) for item in obj]
+    return obj
+
+
+def _genai_version():
+    try:
+        from importlib.metadata import version
+
+        return version("google-genai")
+    except Exception:
+        return "unknown"
+
+
+def _install_camel_shim():
+    """在 SDK 真正发请求前把 body 转成 camelCase（只做一次，1.x 上等于空操作）。"""
+    global _CAMEL_SHIM_INSTALLED, _CAMEL_SHIM_CHECKED
+    if _CAMEL_SHIM_INSTALLED:
+        return
+    try:
+        import google.genai._api_client as api_client
+    except Exception:
+        _CAMEL_SHIM_INSTALLED = True
+        return
+    try:
+        original = api_client.BaseApiClient.request
+        if getattr(original, "_xinodes_camelcase", False):
+            _CAMEL_SHIM_INSTALLED = True
+            return
+
+        def request(self, http_method, path, request_dict, *args, **kwargs):
+            global _CAMEL_SHIM_CHECKED
+            body = _camelize_request_dict(request_dict)
+            if not _CAMEL_SHIM_CHECKED:
+                _CAMEL_SHIM_CHECKED = True
+                # 只验一次：转完之后若还残留 snake_case 图片字段，说明网关会丢图。
+                try:
+                    text = json.dumps(body, ensure_ascii=False, default=str)
+                    snake = '"mime_type":' in text
+                    print(
+                        "[XiNodes Gemini] google-genai %s，请求体已转 camelCase（%s）"
+                        % (_genai_version(), "仍存在 mime_type，图片可能被丢弃！" if snake else "mimeType ✓")
+                    )
+                except Exception:
+                    pass
+            return original(self, http_method, path, body, *args, **kwargs)
+
+        request._xinodes_camelcase = True
+        api_client.BaseApiClient.request = request
+        _CAMEL_SHIM_INSTALLED = True
+        print(f"[XiNodes Gemini] google-genai {_genai_version()}，已启用请求体 camelCase 兼容层。")
+    except Exception as error:
+        _CAMEL_SHIM_INSTALLED = True
+        print(f"[XiNodes Gemini] camelCase 兼容层安装失败：{error}")
+
+
+def _ensure_genai():
+    """Import google.genai on first use (execute paths bind both globals)."""
+    global genai, types
+    if genai is None:
+        try:
+            from google import genai as _genai
+            from google.genai import types as _types
+        except ImportError as error:
+            raise RuntimeError(
+                "[XiNodes Gemini] the 'google-genai' package is required. "
+                "Install it into ComfyUI's Python environment with: "
+                "pip install google-genai"
+            ) from error
+        genai, types = _genai, _types
+        _install_camel_shim()
+    return genai, types
+
 
 def tensor_to_pil(tensor_img, max_dim=1536):
     if len(tensor_img.shape) == 4:
@@ -59,7 +158,31 @@ def clean_text_media_references(text):
 
 
 GLOBAL_CONTEXT_MEMORY = {}
-MAX_CONTEXT_BYTES = 512 * 1024  # 512 KB
+MAX_CONTEXT_BYTES = 512 * 1024  # 512 KB：只做内存兜底，真正的请求裁剪按 token 算
+
+# 服务端单请求的输入上限（错误信息里明确给出 65536）。注意这是"输入"，
+# 不是输出；历史、system prompt、当前 prompt 和参考图全都算在里面。
+MAX_INPUT_TOKENS = 65536
+# 历史最多占用的 token：给当前 prompt / system prompt / 图片留出余量。
+HISTORY_TOKEN_BUDGET = 24000
+# 1536px JPEG 单张图的粗略 token 上限（Gemini 按 tile 计费，实际通常更低）。
+IMAGE_TOKEN_ESTIMATE = 1500
+# 估算误差与协议开销的缓冲，避免卡在 65536 边界上。
+TOKEN_SAFETY_MARGIN = 2048
+
+
+def estimate_tokens(text):
+    """粗估 token 数：CJK 字符约 1 token/字，其它字符约 4 字符/token。
+
+    只要一个量级正确的数字即可——用于决定"要不要裁历史"，不需要精确。
+    """
+    if not text:
+        return 0
+    text = str(text)
+    cjk = sum(1 for ch in text if ord(ch) >= 0x2E80)
+    other = len(text) - cjk
+    return int(cjk + other * 0.25) + 1
+
 
 def get_context_history(session_id):
     if session_id not in GLOBAL_CONTEXT_MEMORY:
@@ -73,7 +196,15 @@ def clear_context_history(session_id=None):
     else:
         GLOBAL_CONTEXT_MEMORY.clear()
 
-def sanitize_and_trim_history(history_list):
+def _history_tokens(clean_history):
+    total = 0
+    for c in clean_history:
+        for p in c.parts or []:
+            if getattr(p, "text", None):
+                total += estimate_tokens(p.text)
+    return total
+
+def sanitize_and_trim_history(history_list, max_tokens=HISTORY_TOKEN_BUDGET):
     clean_history = []
     for item in history_list:
         if not isinstance(item, types.Content):
@@ -101,6 +232,14 @@ def sanitize_and_trim_history(history_list):
                     total += len(p.text.encode('utf-8'))
         return total
 
+    # 先按 token 预算从最旧的一轮开始丢（一轮 = user + model 两条）
+    while clean_history and _history_tokens(clean_history) > max_tokens:
+        if len(clean_history) >= 2:
+            clean_history = clean_history[2:]
+        else:
+            clean_history.pop(0)
+
+    # 极端情况（单条就超字节上限）再按字节兜底
     while clean_history and calc_bytes(clean_history) > MAX_CONTEXT_BYTES:
         if len(clean_history) >= 2:
             clean_history = clean_history[2:]
@@ -137,7 +276,7 @@ class XiGeminiAPI(comfy_io.ComfyNode):
                 comfy_io.Combo.Input("resolution", options=["Auto", "512", "1K", "2K", "4K"], default="1K",
                                tooltip="目标输出分辨率。2K/4K 使用原生高分辨率模式。"),
                 comfy_io.Combo.Input("context_memory", options=["enable", "disable"], default="enable",
-                               tooltip="enable 时按 model+url 维护会话上下文（上限 512KB）。"),
+                               tooltip="enable 时按 model+url 维护会话上下文；按 token 预算自动裁剪旧轮次，超限时还会丢弃历史重试一次。"),
                 comfy_io.Boolean.Input("clear_history", default=False, tooltip="勾选后本次调用前清空该会话的上下文。"),
                 comfy_io.Combo.Input("multi_image_mode", options=["process_separately", "combine_in_one_prompt"],
                                default="process_separately", tooltip="多张输入图是分别请求，还是合并进同一个 prompt。"),
@@ -156,6 +295,9 @@ class XiGeminiAPI(comfy_io.ComfyNode):
 
     @classmethod
     def execute(cls, base_url, api_key, model, mode, system_prompt, user_prompt, aspect_ratio, resolution, context_memory, clear_history, multi_image_mode, temperature, seed, timeout, **kwargs):
+        # 首次执行时才导入 google-genai：缺依赖只让这个节点报错，不影响整包加载
+        _ensure_genai()
+
         # 1. 历史记忆控制
         session_id = f"{model.strip()}_{base_url.strip()}"
         if clear_history:
@@ -217,10 +359,29 @@ class XiGeminiAPI(comfy_io.ComfyNode):
                 current_user_parts.append(types.Part.from_text(text=full_prompt_text))
 
             contents = []
+            history_contents = []
             if context_memory == "enable":
+                # 按"这次请求还剩多少 token"来裁历史：prompt、system、图片先扣掉，
+                # 剩下的才是历史可用预算（再与 HISTORY_TOKEN_BUDGET 取小）。
+                prompt_tokens = estimate_tokens(full_prompt_text) + estimate_tokens(system_prompt)
+                image_tokens = IMAGE_TOKEN_ESTIMATE * len(input_images_group)
+                spare = MAX_INPUT_TOKENS - prompt_tokens - image_tokens - TOKEN_SAFETY_MARGIN
+                if spare <= 0:
+                    raise RuntimeError(
+                        "[XiNodes Gemini SDK Error] 本次请求本身就超过模型的输入上限："
+                        f"prompt/system 约 {prompt_tokens} token、参考图约 {image_tokens} token，"
+                        f"上限 {MAX_INPUT_TOKENS}。请缩短提示词、减少参考图，或换上下文更大的模型。"
+                    )
+                history_budget = max(0, min(HISTORY_TOKEN_BUDGET, spare))
                 raw_history = get_context_history(session_id)
-                clean_history = sanitize_and_trim_history(raw_history)
-                contents.extend(clean_history)
+                history_contents = sanitize_and_trim_history(raw_history, history_budget)
+                dropped = len(raw_history) - len(history_contents)
+                if dropped > 0:
+                    print(
+                        f"[XiNodes Gemini Memory] 历史超出预算（{history_budget} token），"
+                        f"已丢弃最旧的 {dropped} 条记录。"
+                    )
+                contents.extend(history_contents)
 
             user_content_obj = types.Content(role="user", parts=current_user_parts)
             contents.append(user_content_obj)
@@ -260,7 +421,26 @@ class XiGeminiAPI(comfy_io.ComfyNode):
                 )
             except Exception as e:
                 err_msg = str(e)
-                if ("response_modalities" in err_msg or "responseModalities" in err_msg) and "response_modalities" in config_kwargs:
+                if "maximum number of tokens" in err_msg or "token count exceeds" in err_msg:
+                    # 历史是按预算裁过的，走到这里说明估算仍偏大或服务端口径不同：
+                    # 先丢掉全部历史重试一次，让当前这一轮至少能出结果。
+                    if history_contents:
+                        print(
+                            f"[XiNodes Gemini SDK Warning] 输入超过 {MAX_INPUT_TOKENS} token，"
+                            f"丢弃 {len(history_contents)} 条会话历史后重试一次..."
+                        )
+                        response = client.models.generate_content(
+                            model=model_name,
+                            contents=[user_content_obj],
+                            config=config,
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"[XiNodes Gemini SDK Error] 输入超过模型的 token 上限（{MAX_INPUT_TOKENS}），"
+                            "且已经没有可裁的历史。请缩短 user_prompt / system_prompt、减少参考图，"
+                            f"或把 context_memory 设为 disable。原始错误：{e}"
+                        )
+                elif ("response_modalities" in err_msg or "responseModalities" in err_msg) and "response_modalities" in config_kwargs:
                     print(f"[XiNodes Gemini SDK Warning] Gateway does not support response_modalities ({err_msg}). Retrying without it...")
                     config_kwargs.pop("response_modalities", None)
                     config_retry = types.GenerateContentConfig(**config_kwargs)
